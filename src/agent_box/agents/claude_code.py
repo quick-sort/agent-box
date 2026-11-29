@@ -273,8 +273,189 @@ def _get_answer_client() -> AsyncAnthropic:
     return _answer_client
 
 
+# Characters tolerated around option numbers in a structured reply —
+# "初始对齐选1", "暴露方式：3", "1和3". Used with str.strip, so each element
+# is an individual character. Anything beyond these plus the question's own
+# header/question text makes the reply free text — the LLM parser's job.
+_NUMBER_REPLY_FILLERS = "选项选第个用是要为的号和与跟：:。.!！~～"
+
+
+def _option_label(option: Any) -> str | None:
+    """Return the display label of an AskUserQuestion option, if any."""
+    if isinstance(option, dict):
+        label = option.get("label")
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+        return None
+    if isinstance(option, str) and option.strip():
+        return option.strip()
+    return None
+
+
+def _iter_numbered_options(
+    questions: list[dict],
+) -> list[tuple[int, int, dict, Any]]:
+    """Return ``(global_number, question_index, question, option)`` rows.
+
+    This numbering is the single contract shared by the question display
+    (``_format_question``), the deterministic reply resolver
+    (``_resolve_reply_by_number``) and the LLM answer parser
+    (``_parse_user_answer``): option numbers keep counting across questions
+    (Q1's options are 1..2, Q2's continue at 3..5) instead of restarting
+    at 1 per question.
+
+    Why global: IM clients show all options as one flat numbered list. QQ's
+    markdown renderer treats consecutive ``N.`` lines as a single ordered
+    list and renumbers the second question's options 3,4,5 even when the
+    source text restarts at 1 — so per-question numbering makes the numbers
+    the user replies with differ from what any parser would guess. With a
+    global sequence, source text, rendered list and reply all agree.
+    """
+    rows: list[tuple[int, int, dict, Any]] = []
+    number = 0
+    for qi, question in enumerate(questions):
+        if not isinstance(question, dict):
+            continue
+        options = question.get("options")
+        if not isinstance(options, list):
+            continue
+        for option in options:
+            number += 1
+            rows.append((number, qi, question, option))
+    return rows
+
+
+def _resolve_reply_by_number(
+    questions: list[dict],
+    user_reply: str,
+) -> dict[str, Any] | None:
+    """Deterministically resolve a structured reply to question answers.
+
+    A reply qualifies when every segment references options by their global
+    number ("1,3", "初始对齐1， 暴露方式3") or by verbatim option label
+    ("暴露方式redpi 直接暴露（推荐）"), and every question ends up answered
+    exactly once (multiSelect questions may take several). Anything else —
+    free text, partial answers, numbers that contradict the question the
+    segment names — returns ``None`` so the LLM parser takes over with the
+    same numbering as context.
+    """
+    if not isinstance(questions, list) or not questions:
+        return None
+    rows = _iter_numbered_options(questions)
+    if not rows:
+        return None
+    # Every question must have options for a fully deterministic mapping;
+    # a question without options needs the user's free text (LLM's job).
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        options = question.get("options")
+        if not isinstance(options, list) or not options:
+            return None
+
+    by_number: dict[int, tuple[int, str]] = {}
+    for number, qi, _question, option in rows:
+        label = _option_label(option)
+        if label is not None:
+            by_number[number] = (qi, label)
+
+    reply = (user_reply or "").strip()
+    if not reply:
+        return None
+    segments = [s for s in re.split(r"[\n,，、;；]+", reply) if s.strip()]
+
+    # Known question references (header / question text), longest first so a
+    # longer phrase wins over an overlapping shorter one.
+    question_refs: list[tuple[str, int]] = []
+    for qi, question in enumerate(questions):
+        if not isinstance(question, dict):
+            continue
+        for field in ("header", "question", "prompt", "message"):
+            value = question.get(field)
+            if isinstance(value, str) and value.strip():
+                question_refs.append((value.strip(), qi))
+    question_refs.sort(key=lambda pair: len(pair[0]), reverse=True)
+
+    # Label rows sorted longest-first so an overlapping shorter label
+    # ("A" vs "AB") cannot match and consume the longer one's text first.
+    label_rows = sorted(
+        ((qi, label) for _number, qi, _question, option in rows
+         if (label := _option_label(option))),
+        key=lambda row: len(row[1]),
+        reverse=True,
+    )
+
+    picks: dict[int, list[str]] = {}
+    for raw_segment in segments:
+        residue = raw_segment.strip()
+        if not residue:
+            continue
+
+        # 1) Verbatim option labels — matched before number extraction
+        #    because a label may itself contain digits ("选项2：直接删目录").
+        for qi, label in label_rows:
+            if label in residue:
+                residue = residue.replace(label, " ", 1)
+                picks.setdefault(qi, []).append(label)
+
+        # 2) Which question does the segment name? (optional)
+        named_qi: int | None = None
+        for ref, qi in question_refs:
+            if ref in residue:
+                if named_qi is not None and named_qi != qi:
+                    return None  # names two different questions — ambiguous
+                residue = residue.replace(ref, " ", 1)
+                named_qi = qi
+
+        # 3) Option numbers, resolved against the global numbering.
+        numbers = [int(n) for n in re.findall(r"\d+", residue)]
+        for number in numbers:
+            if number not in by_number:
+                return None  # out-of-range number → not a structured reply
+            qi, label = by_number[number]
+            if named_qi is not None and qi != named_qi:
+                # The segment names one question but the number belongs to
+                # another (the user is numbering per-question, not
+                # globally). Don't guess — let the LLM parser decide.
+                return None
+            picks.setdefault(qi, []).append(label)
+        if numbers:
+            leftover = re.sub(r"\d+", " ", residue)
+            if leftover.strip(f"{_NUMBER_REPLY_FILLERS} \t"):
+                return None  # unexplained text alongside the numbers
+
+        elif residue.strip(f"{_NUMBER_REPLY_FILLERS} \t"):
+            return None  # free text the pattern cannot explain
+
+    answers: dict[str, Any] = {}
+    for qi, question in enumerate(questions):
+        if not isinstance(question, dict):
+            continue
+        labels = list(dict.fromkeys(picks.get(qi, [])))
+        if not labels:
+            return None  # question left unanswered → not fully structured
+        key = (
+            question.get("question")
+            or question.get("prompt")
+            or question.get("message")
+            or question.get("header")
+            or f"question_{qi}"
+        )
+        if question.get("multiSelect"):
+            answers[key] = labels
+        elif len(labels) == 1:
+            answers[key] = labels[0]
+        else:
+            return None  # several picks for a single-select question
+    return answers
+
+
 async def _parse_user_answer(questions: list[dict], user_reply: str) -> dict:
     """Map free-text user reply to structured AskUserQuestion answers via LLM.
+
+    The prompt includes the global option numbering shown to the user
+    (``_iter_numbered_options``) so numeric replies are mapped against the
+    numbers the user actually saw rather than the model's guess.
 
     Returns ``{"answers": {"<question>": "<label or free text>"}}`` on success.
     Raises on JSON parse failure so callers can fall back to the ``response`` field.
@@ -285,14 +466,26 @@ async def _parse_user_answer(questions: list[dict], user_reply: str) -> dict:
         or "claude-haiku-4-5-20251001"
     )
     q_json = json.dumps(questions, ensure_ascii=False, indent=2)
+    numbering_lines = []
+    for number, _qi, question, option in _iter_numbered_options(questions):
+        label = _option_label(option) or "(无标签)"
+        header = (
+            str(question.get("header") or str(question.get("question") or "")[:24])
+            if isinstance(question, dict) else ""
+        )
+        numbering_lines.append(f"{number}. [{header}] {label}")
+    numbering = "\n".join(numbering_lines) or "(无选项)"
     prompt = (
         "将用户回复映射为每个问题的答案。\n\n"
         f"问题列表（JSON）：\n{q_json}\n\n"
+        f"选项编号对照（编号跨问题全局连续，不按问题重置）：\n{numbering}\n\n"
         f"用户回复：{user_reply}\n\n"
         "rules:\n"
         "- key 为问题的 question 字段\n"
         "- value 为用户选择的 option label（字符串）\n"
         "- multiSelect 题的 value 为 label 数组\n"
+        "- 用户回复中的数字指上面编号对照表里的全局编号，优先按对照表映射为 label；"
+        "若某段提到具体问题但数字与该问题对不上，按该问题内选项顺序解释\n"
         "- 若回复无法对应任何选项，直接用用户原文作为 value\n"
         "只返回 JSON，不加代码块：\n"
         '{"answers": {"<question>": "<label or user text>"}}'
@@ -533,6 +726,13 @@ class ClaudeCodeAgent(BaseAgent):
                 multiSelect: boolean
             }]
         }
+
+        Option numbers use the global sequence from ``_iter_numbered_options``
+        — they keep counting across questions instead of restarting at 1,
+        because IM clients render all options as one flat numbered list (QQ's
+        markdown renderer renumbers consecutive ``N.`` lines into a single
+        sequence). The reply parser resolves numbers against the same
+        sequence, so a number the user types means exactly the option they saw.
         """
         inp = block.input or {}
 
@@ -541,6 +741,7 @@ class ClaudeCodeAgent(BaseAgent):
 
         if questions_data and isinstance(questions_data, list):
             lines = []
+            number = 0
             for i, q in enumerate(questions_data):
                 if not isinstance(q, dict):
                     continue
@@ -558,19 +759,20 @@ class ClaudeCodeAgent(BaseAgent):
 
                 lines.append(question_text)
 
-                # Format options
+                # Format options with the shared global numbering
                 options = q.get("options")
                 if options and isinstance(options, list):
-                    for j, opt in enumerate(options, 1):
+                    for opt in options:
+                        number += 1
                         if isinstance(opt, dict):
-                            label = opt.get("label", f"Option {j}")
+                            label = opt.get("label", f"Option {number}")
                             desc = opt.get("description", "")
                             if desc:
-                                lines.append(f"  {j}. {label} — {desc}")
+                                lines.append(f"  {number}. {label} — {desc}")
                             else:
-                                lines.append(f"  {j}. {label}")
+                                lines.append(f"  {number}. {label}")
                         else:
-                            lines.append(f"  {j}. {opt}")
+                            lines.append(f"  {number}. {opt}")
 
                 # Add separator between multiple questions
                 if i < len(questions_data) - 1:
@@ -654,6 +856,9 @@ class ClaudeCodeAgent(BaseAgent):
     #          ``updated_input.answers``. The CLI's tool execution formats
     #          those into the tool_result the LLM sees — this is the
     #          supported injection channel (the interactive UI uses it too).
+    #          Reply parsing shares the global option numbering with the
+    #          question display (``_iter_numbered_options``): a number the
+    #          user types means exactly the option the IM client showed them.
     #        - ExitPlanMode → allow on approval (the CLI runs call() and
     #          exits plan mode), or deny with feedback whose message becomes
     #          the is_error tool_result.
@@ -735,13 +940,20 @@ class ClaudeCodeAgent(BaseAgent):
         if tool_name == "ExitPlanMode":
             return _build_exit_plan_permission(reply)
 
-        # AskUserQuestion — map free-text reply to structured answers via the
-        # small model, then inject them as ``updatedInput.answers``. The CLI's
-        # tool execution formats them into the tool_result the LLM sees.
+        # AskUserQuestion — resolve the reply against the same global option
+        # numbering the user saw (see ``_iter_numbered_options``), then inject
+        # the answers as ``updatedInput.answers``. The CLI's tool execution
+        # formats them into the tool_result the LLM sees.
+        #
+        # Structured replies ("1,3", "初始对齐1， 暴露方式3", verbatim labels)
+        # are mapped deterministically; everything else goes through the
+        # small model, which receives the numbering table as context.
         questions = pending.get("questions", [])
         try:
-            parsed = await _parse_user_answer(questions, reply)
-            answers = parsed.get("answers", {})
+            answers = _resolve_reply_by_number(questions, reply)
+            if answers is None:
+                parsed = await _parse_user_answer(questions, reply)
+                answers = parsed.get("answers", {})
         except Exception as e:
             log.warning(
                 "AskUserQuestion answer parser failed (%s: %s), "
