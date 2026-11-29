@@ -1115,6 +1115,208 @@ def test_format_question_multiple_questions():
     assert "Second question?" in result
 
 
+def test_format_question_numbers_options_globally():
+    """Option numbers continue across questions — QQ's markdown renderer
+    merges consecutive ``N.`` lines into one ordered list, so the second
+    question's options must not restart at 1."""
+    from claude_agent_sdk import ToolUseBlock
+    from agent_box.agents.claude_code import ClaudeCodeAgent
+
+    block = ToolUseBlock(
+        id="t6",
+        name="AskUserQuestion",
+        input={
+            "questions": [
+                {
+                    "question": "First question?",
+                    "header": "Q1",
+                    "options": [{"label": "A"}, {"label": "B"}],
+                },
+                {
+                    "question": "Second question?",
+                    "header": "Q2",
+                    "options": [{"label": "X"}, {"label": "Y"}, {"label": "Z"}],
+                },
+            ]
+        },
+    )
+    result = ClaudeCodeAgent._format_question(block)
+    assert "  1. A" in result
+    assert "  2. B" in result
+    assert "  3. X" in result
+    assert "  4. Y" in result
+    assert "  5. Z" in result
+    assert "  1. X" not in result
+
+
+def test_format_question_numbering_matches_parser_numbering():
+    """The rendered numbers and _iter_numbered_options must never drift apart."""
+    from claude_agent_sdk import ToolUseBlock
+    from agent_box.agents.claude_code import ClaudeCodeAgent, _iter_numbered_options
+
+    questions = [
+        {"question": "F?", "header": "H1", "options": [{"label": "A"}, {"label": "B"}]},
+        {"question": "S?", "header": "H2", "options": [{"label": "X"}, {"label": "Y"}]},
+    ]
+    block = ToolUseBlock(id="t7", name="AskUserQuestion", input={"questions": questions})
+    rendered = ClaudeCodeAgent._format_question(block)
+    for number, _qi, _question, option in _iter_numbered_options(questions):
+        assert f"  {number}. {option['label']}" in rendered
+
+
+# Reproduction of the 2026-11-29 incident: the user saw Q1 options as 1,2 and
+# Q2 options renumbered to 3,4,5 (QQ flattens the markdown list), replied
+# "初始对齐1， 暴露方式3" meaning Q1 opt 1 + Q2 opt 1 — but the parser read
+# "3" as Q2's third option.
+_INCIDENT_QUESTIONS = [
+    {
+        "question": "两台 NAS 现有 dataset 已各自分化，上线前先做初始对齐吗？",
+        "header": "初始对齐",
+        "multiSelect": False,
+        "options": [
+            {"label": "先对齐再上线（推荐）"},
+            {"label": "先上线后对齐"},
+        ],
+    },
+    {
+        "question": "S3 接口怎么对外提供？",
+        "header": "暴露方式",
+        "multiSelect": False,
+        "options": [
+            {"label": "redpi 直接暴露（推荐）"},
+            {"label": "经 homebox nginx"},
+            {"label": "公网暴露"},
+        ],
+    },
+]
+
+
+def test_resolve_reply_by_number_incident_reply():
+    """"暴露方式3" must resolve to global #3 = Q2's first option, not Q2's third."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    answers = _resolve_reply_by_number(_INCIDENT_QUESTIONS, "初始对齐1， 暴露方式3")
+    assert answers == {
+        "两台 NAS 现有 dataset 已各自分化，上线前先做初始对齐吗？": "先对齐再上线（推荐）",
+        "S3 接口怎么对外提供？": "redpi 直接暴露（推荐）",
+    }
+
+
+def test_resolve_reply_by_number_bare_numbers():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    answers = _resolve_reply_by_number(_INCIDENT_QUESTIONS, "1,3")
+    assert answers == {
+        "两台 NAS 现有 dataset 已各自分化，上线前先做初始对齐吗？": "先对齐再上线（推荐）",
+        "S3 接口怎么对外提供？": "redpi 直接暴露（推荐）",
+    }
+
+
+def test_resolve_reply_by_number_verbatim_label():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    answers = _resolve_reply_by_number(
+        _INCIDENT_QUESTIONS, "初始对齐1， 暴露方式redpi 直接暴露（推荐）"
+    )
+    assert answers["S3 接口怎么对外提供？"] == "redpi 直接暴露（推荐）"
+
+
+def test_resolve_reply_by_number_partial_label_returns_none():
+    """A partial label (user drops the "（推荐）" suffix) is not matched —
+    the LLM parser handles fuzzy label text."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert (
+        _resolve_reply_by_number(_INCIDENT_QUESTIONS, "初始对齐1， 暴露方式redpi 直接暴露")
+        is None
+    )
+
+
+def test_resolve_reply_by_number_single_question_with_digit_label():
+    """Labels containing digits ("选项2：直接删目录") must be matched as labels,
+    the embedded digit must not be read as an option number."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    questions = [
+        {
+            "question": "工作区目录怎么处理？",
+            "header": "目录处置",
+            "options": [
+                {"label": "选项1：先提交再删目录"},
+                {"label": "选项2：直接删目录"},
+                {"label": "选项3：保留目录"},
+            ],
+        }
+    ]
+    answers = _resolve_reply_by_number(questions, "目录处置2")
+    assert answers == {"工作区目录怎么处理？": "选项2：直接删目录"}
+
+
+def test_resolve_reply_by_number_multiselect():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    questions = [
+        {
+            "question": "Which frameworks?",
+            "header": "Frameworks",
+            "multiSelect": True,
+            "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}],
+        }
+    ]
+    assert _resolve_reply_by_number(questions, "1和3") == {"Which frameworks?": ["A", "C"]}
+    assert _resolve_reply_by_number(questions, "1,3") == {"Which frameworks?": ["A", "C"]}
+
+
+def test_resolve_reply_by_number_free_text_returns_none():
+    """Anything the pattern can't fully explain defers to the LLM parser."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert _resolve_reply_by_number(_INCIDENT_QUESTIONS, "嗯，我想想，还是先上线再说吧") is None
+    # natural-language numbers are not digits
+    assert _resolve_reply_by_number(_INCIDENT_QUESTIONS, "初始对齐选第一个") is None
+
+
+def test_resolve_reply_by_number_out_of_range_returns_none():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert _resolve_reply_by_number(_INCIDENT_QUESTIONS, "1,9") is None
+
+
+def test_resolve_reply_by_number_per_question_numbering_returns_none():
+    """"暴露方式1" names Q2 but global #1 belongs to Q1 — the user numbers
+    per-question; the resolver must not guess."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert _resolve_reply_by_number(_INCIDENT_QUESTIONS, "初始对齐1， 暴露方式1") is None
+
+
+def test_resolve_reply_by_number_partial_answer_returns_none():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert _resolve_reply_by_number(_INCIDENT_QUESTIONS, "3") is None
+
+
+def test_resolve_reply_by_number_no_options_returns_none():
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    assert _resolve_reply_by_number([{"question": "Which file?"}], "main.py") is None
+
+
+def test_resolve_reply_by_number_overlapping_labels():
+    """A longer label must not be consumed by an overlapping shorter one."""
+    from agent_box.agents.claude_code import _resolve_reply_by_number
+
+    questions = [
+        {
+            "question": "Which one?",
+            "header": "Pick",
+            "options": [{"label": "A"}, {"label": "AB"}, {"label": "B"}],
+        }
+    ]
+    answers = _resolve_reply_by_number(questions, "AB")
+    assert answers == {"Which one?": "AB"}
+
+
 @pytest.mark.anyio
 async def test_run_yields_tool_summary_as_text(sample_project: ProjectInfo, monkeypatch):
     """Multiple tool calls should each yield a brief text line."""
