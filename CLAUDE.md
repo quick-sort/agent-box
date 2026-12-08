@@ -38,6 +38,7 @@ AgentHub relay ─┘                                   RelayChannel.send_reply(
 - **Agent → channel file bridge** — agent uses `[SEND_FILE:/path]` markers (injected via system prompt) to signal file delivery. Agent layer parses markers and generates `OutgoingMessage(data={"file_path": path})`.
 - **Tool progress feedback** — tool calls (Bash, Read, Edit, etc.) are shown as brief one-line status messages on IM channels. File paths are shortened by stripping project/workspace prefixes. Bursts are throttled by `AGENT_TOOL_PROGRESS_INTERVAL` so a turn with many tool calls cannot exhaust a channel's per-conversation send quota.
 - **Outbound backpressure** — every channel has its own unbounded outbound queue and a serial `send_loop` with a per-send timeout and per-conversation pacing (`min_send_interval`). A slow, disconnected, or rate-limited channel therefore stalls only its own queue; it never blocks the shared router, other channels, or agent turns. WeCom sends are retried on errcode 846607 and QQ falls back from an expired passive `msg_id` to a proactive push.
+- **Stale-reply suppression** — an unbounded queue plus 2.1s WeCom pacing means a burst (e.g. scheduled proactive replies) can take minutes to drain. `send_loop` drops messages from an older inbound turn once a newer one arrives (epoch stamping in `App.handle_message`, with a short grace for the previous turn's tail), drops anything queued longer than `OUTBOUND_MAX_AGE`, and merges consecutive queued tool-progress lines into one message. Without this, a user's fresh question is answered by a reply queued minutes earlier.
 
 ## Project Structure
 
@@ -94,6 +95,9 @@ src/agent_box/
 - `AGENT_PERMISSION_MODE` — Claude Code permission mode (default: `bypassPermissions`)
 - `AGENT_TOOL_PROGRESS` — set to `false` to stop emitting one-line tool-call progress messages (`🔧`/`📖`/`✏️` …) to channels (default: `true`)
 - `AGENT_TOOL_PROGRESS_INTERVAL` — minimum seconds between two tool-progress messages in a conversation (default: `5.0`; bursts are dropped to stay inside channel rate limits)
+- `OUTBOUND_MAX_AGE` — drop an outbound message that waited longer than this many seconds in a channel's send queue (default: `30.0`; `0` disables age-based dropping)
+- `OUTBOUND_MERGE_PROGRESS` — merge consecutive queued tool-progress messages into one send (default: `true`)
+- `OUTBOUND_MERGE_MAX_CHARS` — flush a merged progress message at this length (default: `2000`)
 - `ANTHROPIC_API_KEY` — required by Claude Code SDK and the project-management Router
 - `AGENTS` — enabled backend JSON array (default `["claude_code"]`)
 - `DEFAULT_AGENT` — backend assigned to new projects (default `claude_code`)

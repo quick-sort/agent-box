@@ -277,6 +277,28 @@ async def test_handle_message_no_tag_when_same_project(tmp_path: Path):
     assert msg.text == "done"
 
 
+@pytest.mark.anyio
+async def test_handle_message_stamps_turn_epoch(tmp_path: Path):
+    """Each inbound turn bumps the conversation epoch and stamps its replies."""
+    app = _make_app(tmp_path)
+    app.sessions.create("proj-a")
+    app.sessions.set_current("proj-a")
+    app.router.route = AsyncMock(return_value=RouteResult(project="proj-a"))
+
+    mock_agent = _async_iter_agent("reply")
+
+    with patch("agent_box.main.create_agent", return_value=mock_agent):
+        send, recv = anyio.create_memory_object_stream[OutgoingMessage](4)
+        await app.handle_message(_msg("q1"), send)
+        await app.handle_message(_msg("q2"), send)
+
+    first = recv.receive_nowait()
+    second = recv.receive_nowait()
+    assert first.data["_epoch"] == 1
+    assert second.data["_epoch"] == 2
+    assert app._get_conv_epoch()[("test", "u1")] == 2
+
+
 # ── Channel specs (multi-instance) ──
 
 
