@@ -19,11 +19,14 @@ class ProgressThrottle:
     """
 
     def __init__(self) -> None:
-        self._last = 0.0
+        # ``None`` (not 0.0) so the first call always passes: on a freshly
+        # booted host ``time.monotonic()`` can be smaller than ``interval``,
+        # which would suppress the very first progress line.
+        self._last: float | None = None
 
     def allow(self, interval: float) -> bool:
         now = time.monotonic()
-        if interval > 0 and now - self._last < interval:
+        if self._last is not None and interval > 0 and now - self._last < interval:
             return False
         self._last = now
         return True

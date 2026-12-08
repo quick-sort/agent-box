@@ -1414,6 +1414,21 @@ def test_progress_throttle_allows_first_then_suppresses():
     assert throttle.allow(0.0) is True
 
 
+def test_progress_throttle_allows_first_on_fresh_host(monkeypatch):
+    """The first call must pass even when monotonic() is below the interval.
+
+    CI containers can have an uptime shorter than the throttle interval, so a
+    ``_last = 0.0`` sentinel wrongly treated the first progress line as a
+    duplicate and suppressed it.
+    """
+    from agent_box.agents import base
+
+    monkeypatch.setattr(base.time, "monotonic", lambda: 5.0)
+    throttle = base.ProgressThrottle()
+    assert throttle.allow(60.0) is True
+    assert throttle.allow(60.0) is False
+
+
 # ── SEND_FILE marker parsing ──
 
 
