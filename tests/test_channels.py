@@ -167,6 +167,122 @@ async def test_send_loop_does_not_pace_undeliverable_messages():
     assert sent_at[0] - start < 0.15
 
 
+@pytest.mark.anyio
+async def test_send_loop_drops_stale_message():
+    """A message that waited longer than outbound_max_age must not be sent.
+
+    Reproduces the WeCom symptom: scheduled replies back up behind the 2.1s
+    pacing and are delivered minutes later, so a fresh user question gets an
+    answer to an older one.
+    """
+    import time as _time
+
+    sent: list[str] = []
+
+    class Fresh(BaseChannel):
+        outbound_max_age = 0.5
+
+        async def start(self): pass
+        async def send_reply(self, msg: OutgoingMessage):
+            sent.append(msg.text)
+
+    send, recv = anyio.create_memory_object_stream[OutgoingMessage](16)
+    stale = OutgoingMessage(text="old-reply", user_id="u1")
+    stale.created_at = _time.monotonic() - 10
+    await send.send(stale)
+    await send.send(OutgoingMessage(text="fresh-reply", user_id="u1"))
+    await send.aclose()
+
+    channel = Fresh(MagicMock())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(channel.send_loop, recv)
+
+    assert sent == ["fresh-reply"]
+
+
+@pytest.mark.anyio
+async def test_send_loop_drops_superseded_message():
+    """Messages from an older turn are dropped once a newer turn arrives."""
+    sent: list[str] = []
+
+    class Superseding(BaseChannel):
+        superseded_grace = 0.0
+
+        async def start(self): pass
+        async def send_reply(self, msg: OutgoingMessage):
+            sent.append(msg.text)
+
+    send, recv = anyio.create_memory_object_stream[OutgoingMessage](16)
+    await send.send(OutgoingMessage(text="reply2", user_id="u1", data={"_epoch": 2}))
+    await send.send(OutgoingMessage(text="reply3", user_id="u1", data={"_epoch": 3}))
+    await send.send(OutgoingMessage(text="reply5", user_id="u1", data={"_epoch": 5}))
+    await send.aclose()
+
+    channel = Superseding(MagicMock())
+    channel._channel_key = "wecom:test"
+    channel._conv_epoch = {("wecom:test", "u1"): 5}
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(channel.send_loop, recv)
+
+    assert sent == ["reply5"]
+
+
+@pytest.mark.anyio
+async def test_send_loop_merges_progress_messages():
+    """Consecutive queued tool-progress lines are delivered as one message."""
+    sent: list[str] = []
+
+    class Merging(BaseChannel):
+        async def start(self): pass
+        async def send_reply(self, msg: OutgoingMessage):
+            sent.append(msg.text)
+
+    send, recv = anyio.create_memory_object_stream[OutgoingMessage](16)
+    await send.send(OutgoingMessage(
+        text="🔧 Bash: ls", user_id="u1", data={"progress": True},
+    ))
+    await send.send(OutgoingMessage(
+        text="📖 Read: a.py", user_id="u1", data={"progress": True},
+    ))
+    await send.send(OutgoingMessage(text="final answer", user_id="u1"))
+    await send.aclose()
+
+    channel = Merging(MagicMock())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(channel.send_loop, recv)
+
+    assert sent == ["🔧 Bash: ls\n📖 Read: a.py", "final answer"]
+
+
+@pytest.mark.anyio
+async def test_send_loop_merge_stops_before_char_limit():
+    """A merge that would exceed the cap keeps the next line separate."""
+    sent: list[str] = []
+
+    class Merging(BaseChannel):
+        merge_progress_max_chars = 10
+
+        async def start(self): pass
+        async def send_reply(self, msg: OutgoingMessage):
+            sent.append(msg.text)
+
+    send, recv = anyio.create_memory_object_stream[OutgoingMessage](16)
+    await send.send(OutgoingMessage(
+        text="aaaaa", user_id="u1", data={"progress": True},
+    ))
+    await send.send(OutgoingMessage(
+        text="bbbbb", user_id="u1", data={"progress": True},
+    ))
+    await send.aclose()
+
+    channel = Merging(MagicMock())
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(channel.send_loop, recv)
+
+    assert sent == ["aaaaa", "bbbbb"]
+
+
 # ── WeixinChannel ──
 
 @pytest.mark.anyio

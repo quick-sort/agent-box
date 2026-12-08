@@ -48,7 +48,34 @@ class App:
         self.agents: dict[tuple[str, str], BaseAgent] = {}
         self._agent_locks: dict[str, anyio.Lock] = {}
         self._active_turns: dict[tuple[str, str], _ActiveTurn] = {}
+        # Newest inbound turn per (channel, conversation). Outbound messages
+        # carry their turn's epoch; the channel's send_loop drops anything
+        # older than the newest one, so a fresh reply is never buried behind
+        # replies queued for an earlier message.
+        self._conv_epoch: dict[tuple[str, str], int] = {}
         self.channel_types: list[str] = []
+
+    def _get_conv_epoch(self) -> dict[tuple[str, str], int]:
+        # Tests may construct App via __new__, so keep this registry lazy too.
+        epochs = getattr(self, "_conv_epoch", None)
+        if epochs is None:
+            epochs = self._conv_epoch = {}
+        return epochs
+
+    def _next_epoch(self, channel: str, conversation_id: str | None) -> int:
+        key = (channel, conversation_id or "")
+        epochs = self._get_conv_epoch()
+        epoch = epochs.get(key, 0) + 1
+        epochs[key] = epoch
+        return epoch
+
+    @staticmethod
+    def _stamp(msg: OutgoingMessage, epoch: int) -> OutgoingMessage:
+        """Attach the turn epoch that produced ``msg``."""
+        data = dict(msg.data or {})
+        data["_epoch"] = epoch
+        msg.data = data
+        return msg
 
     def _get_project_lock(self, name: str) -> anyio.Lock:
         # Some tests construct App without calling __init__, so initialize the
@@ -97,6 +124,7 @@ class App:
         self,
         msg: IncomingMessage,
         reply: anyio.abc.ObjectSendStream[OutgoingMessage],
+        epoch: int = 0,
     ) -> None:
         """Cancel this channel/user's active turn without waiting for its project lock."""
         key = (msg.channel, msg.user_id)
@@ -114,7 +142,11 @@ class App:
             cancel_scope.cancel()
             await agent.cancel()
             text = "⏹️ 已停止当前任务。"
-        await reply.send(OutgoingMessage(text=text, user_id=msg.user_id, channel=msg.channel))
+        await reply.send(self._stamp(
+            OutgoingMessage(text=text, user_id=msg.user_id, channel=msg.channel,
+                            conversation_id=msg.conversation_id),
+            epoch,
+        ))
 
     def _create_channel(self, spec: ChannelSpec, send_in: anyio.abc.ObjectSendStream[IncomingMessage]) -> BaseChannel:
         """Instantiate a channel from its spec."""
@@ -144,18 +176,22 @@ class App:
             "handle_message entry: user=%s channel=%s text_preview=%r",
             msg.user_id, msg.channel, (msg.text or "")[:200],
         )
+        # Every inbound message starts a new turn. Anything still queued for
+        # this conversation from an earlier turn is now obsolete, and the
+        # channel's send_loop will drop it instead of delaying this reply.
+        epoch = self._next_epoch(msg.channel, msg.conversation_id)
         if (msg.text or "").strip().casefold() in _STOP_COMMANDS:
-            await self._handle_stop_command(msg, reply)
+            await self._handle_stop_command(msg, reply, epoch)
             return
 
         result = await self.router.route(msg)
 
         if result.reply is not None:
             log.info("router replied directly (no agent call): %r", (result.reply or "")[:200])
-            await reply.send(OutgoingMessage(
+            await reply.send(self._stamp(OutgoingMessage(
                 text=result.reply, user_id=msg.user_id, channel=msg.channel,
                 conversation_id=msg.conversation_id,
-            ))
+            ), epoch))
             reset_project = result.reset_project
             if reset_project is None and result.reset_agent:
                 reset_project = self.sessions.get_current()
@@ -186,27 +222,23 @@ class App:
             # duplicate reply must not become a new coding request after a
             # previous reply has already resolved the prompt.
             if has_pending and not permission_pending_at_arrival:
-                await reply.send(
-                    OutgoingMessage(
-                        text=(
-                            "⚠️ This message arrived before the agent requested permission "
-                            "and was not used as an answer. Please reply to the permission prompt."
-                        ),
-                        user_id=msg.user_id,
-                        channel=msg.channel,
-                        conversation_id=msg.conversation_id,
-                    )
-                )
+                await reply.send(self._stamp(OutgoingMessage(
+                    text=(
+                        "⚠️ This message arrived before the agent requested permission "
+                        "and was not used as an answer. Please reply to the permission prompt."
+                    ),
+                    user_id=msg.user_id,
+                    channel=msg.channel,
+                    conversation_id=msg.conversation_id,
+                ), epoch))
                 return
             if permission_pending_at_arrival and not has_pending:
-                await reply.send(
-                    OutgoingMessage(
-                        text="⚠️ The permission request was already answered; this reply was ignored.",
-                        user_id=msg.user_id,
-                        channel=msg.channel,
-                        conversation_id=msg.conversation_id,
-                    )
-                )
+                await reply.send(self._stamp(OutgoingMessage(
+                    text="⚠️ The permission request was already answered; this reply was ignored.",
+                    user_id=msg.user_id,
+                    channel=msg.channel,
+                    conversation_id=msg.conversation_id,
+                ), epoch))
                 return
 
             key = (msg.channel, msg.user_id)
@@ -239,7 +271,7 @@ class App:
                                 data=out_msg.data,
                                 conversation_id=msg.conversation_id,
                             )
-                        await reply.send(out_msg)
+                        await reply.send(self._stamp(out_msg, epoch))
                     completed = True
                 finally:
                     # ACP sessions are assigned during lazy startup. Persist even
@@ -281,7 +313,7 @@ class App:
         try:
             async with anyio.create_task_group() as tg:
                 # Start each channel's inbound listener and outbound sender
-                for ch in channels.values():
+                for instance_id, ch in channels.items():
                     # Each channel gets its own *unbounded* outbound queue. The
                     # router below must never block: with a bounded queue, one
                     # slow channel fills its buffer and stalls routing for every
@@ -293,6 +325,13 @@ class App:
                     tg.start_soon(ch.send_loop, ch_recv)
                     # Store the send stream for routing
                     ch._outbound_send = ch_send  # type: ignore[attr-defined]
+                    # Let send_loop drop messages superseded by a newer turn.
+                    ch._conv_epoch = self._get_conv_epoch()  # type: ignore[attr-defined]
+                    ch._channel_key = instance_id  # type: ignore[attr-defined]
+                    # Staleness / progress-merging policy from .env.
+                    ch.outbound_max_age = settings.outbound_max_age
+                    ch.merge_progress = settings.outbound_merge_progress
+                    ch.merge_progress_max_chars = settings.outbound_merge_max_chars
 
                 # Route outbound messages to correct channel
                 tg.start_soon(self._route_outbound, recv_out, channels)

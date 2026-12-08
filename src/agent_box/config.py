@@ -122,6 +122,19 @@ class Settings(BaseSettings):
     # None disables proactive compaction (turns fail at the hard limit only).
     agent_auto_compact_threshold: float | None = None
 
+    # Drop outbound messages that waited longer than this many seconds in a
+    # channel's send queue. A paced channel (e.g. WeCom allows 30 messages per
+    # minute) can fall minutes behind during a burst; delivering those stale
+    # replies is worse than dropping them, because the user then answers an
+    # old message instead of the one they just sent. 0 disables the age check.
+    outbound_max_age: float = 30.0
+    # Merge consecutive tool-progress messages that are still queued into a
+    # single message, so a burst of tool calls occupies one pacing slot
+    # instead of one per call.
+    outbound_merge_progress: bool = True
+    # Flush a merged progress message once it reaches this many characters.
+    outbound_merge_max_chars: int = 2000
+
     # Generic ACP driver
     acp_startup_timeout: float = 30.0
     acp_shutdown_timeout: float = 5.0
