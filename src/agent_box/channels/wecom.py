@@ -79,6 +79,47 @@ _SEND_INTERVAL_S = 2.1
 _RATE_LIMIT_MARKERS = ("846607", "frequency limit")
 _RATE_LIMIT_RETRY_DELAYS = (2.0, 4.0)
 
+# WeCom rejects a markdown message whose content exceeds 20480 bytes
+# (errcode 40058). Keep a small margin for the JSON body.
+_MARKDOWN_MAX_BYTES = 20000
+
+
+def _split_markdown(text: str, limit: int = _MARKDOWN_MAX_BYTES) -> list[str]:
+    """Split ``text`` into chunks whose UTF-8 encoding fits in ``limit`` bytes.
+
+    Prefers breaking right after a newline near the limit so the pieces stay
+    readable; a single line longer than the limit is cut at a character
+    boundary. ``"".join(_split_markdown(text)) == text`` always holds.
+    """
+    if len(text.encode("utf-8")) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    rest = text
+    while rest:
+        if len(rest.encode("utf-8")) <= limit:
+            chunks.append(rest)
+            break
+        # Longest prefix whose UTF-8 encoding fits.
+        lo, hi = 0, len(rest)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if len(rest[:mid].encode("utf-8")) <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        cut = lo
+        if cut == 0:  # pragma: no cover - only when limit < one char
+            cut = 1
+        # Prefer the last newline in the final fifth of the chunk.
+        min_cut = max(1, cut - max(1, cut // 5))
+        nl = rest.rfind("\n", min_cut, cut)
+        if nl > 0:
+            cut = nl + 1
+        chunks.append(rest[:cut])
+        rest = rest[cut:]
+    return chunks
+
 
 def _is_rate_limited(exc: BaseException) -> bool:
     text = str(exc).casefold()
@@ -444,7 +485,28 @@ class WecomChannel(BaseChannel):
         await self._send_text(chat_id, msg.text)
 
     async def _send_text(self, chat_id: str, text: str) -> None:
-        """Send a markdown text message, retrying on the frequency limit.
+        """Send a markdown text message, splitting it if WeCom's size cap requires.
+
+        WeCom rejects markdown content over 20480 bytes with errcode 40058.
+        Long replies are split at newline/character boundaries and the pieces
+        are sent in order, paced like separate messages so they stay inside
+        the per-conversation rate limit.
+        """
+        if not self._client:
+            return
+        chunks = _split_markdown(text)
+        if len(chunks) > 1:
+            log.info(
+                "wecom: splitting %d-byte text into %d chunks for %s",
+                len(text.encode("utf-8")), len(chunks), chat_id,
+            )
+        for i, chunk in enumerate(chunks):
+            if i:
+                await asyncio.sleep(_SEND_INTERVAL_S)
+            await self._send_text_chunk(chat_id, chunk)
+
+    async def _send_text_chunk(self, chat_id: str, text: str) -> None:
+        """Send one markdown chunk, retrying on the frequency limit.
 
         WeCom rejects bursts with errcode 846607 (``aibot send msg frequency
         limit exceeded``). Dropping the message loses the agent's reply, so back
