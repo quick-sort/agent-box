@@ -1172,6 +1172,60 @@ async def test_wecom_does_not_retry_other_errors(tmp_path):
     assert calls["n"] == 1
 
 
+def test_split_markdown_short_text_unchanged():
+    from agent_box.channels.wecom import _split_markdown
+
+    assert _split_markdown("hello") == ["hello"]
+
+
+def test_split_markdown_respects_utf8_byte_limit():
+    from agent_box.channels.wecom import _split_markdown
+
+    text = "中" * 5000  # 15000 UTF-8 bytes
+    chunks = _split_markdown(text, limit=1000)
+    assert len(chunks) > 1
+    assert all(len(c.encode("utf-8")) <= 1000 for c in chunks)
+    assert "".join(chunks) == text
+
+
+def test_split_markdown_prefers_newline():
+    from agent_box.channels.wecom import _split_markdown
+
+    text = "a" * 70 + "\n" + "b" * 50
+    chunks = _split_markdown(text, limit=80)
+    assert chunks[0].endswith("\n")
+    assert "".join(chunks) == text
+
+
+@pytest.mark.anyio
+async def test_wecom_sends_long_text_in_chunks(tmp_path, monkeypatch):
+    """A reply over WeCom's 20480-byte markdown cap is split, not rejected."""
+    import types
+
+    from agent_box.channels.wecom import _MARKDOWN_MAX_BYTES
+
+    channel = _make_wecom_channel(tmp_path)
+    sent: list[str] = []
+
+    async def send_message(chat_id, body):
+        sent.append(body["markdown"]["content"])
+
+    fake_client = MagicMock()
+    fake_client.send_message = send_message
+    channel._client = fake_client
+    monkeypatch.setattr(
+        "agent_box.channels.wecom.asyncio",
+        types.SimpleNamespace(sleep=AsyncMock()),
+    )
+
+    text = "x" * (_MARKDOWN_MAX_BYTES + 50)
+    await channel._send_text("chat-1", text)
+
+    assert len(sent) == 2
+    assert "".join(sent) == text
+    assert all(len(c.encode("utf-8")) <= _MARKDOWN_MAX_BYTES for c in sent)
+
+
 # ── OdooChannel ──
 
 
